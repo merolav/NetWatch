@@ -1,5 +1,8 @@
 package com.netwatch.dvr34567
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.SurfaceTexture
@@ -12,6 +15,7 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
@@ -19,6 +23,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
@@ -38,12 +45,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var portInput: EditText
     private lateinit var userInput: EditText
     private lateinit var passInput: EditText
+    private lateinit var rememberPassCheck: CheckBox
     private lateinit var streamToggleBtn: Button
     private lateinit var toggleFormBtn: Button
     private lateinit var formContainer: LinearLayout
     private lateinit var statusBanner: TextView
     private lateinit var videoGrid: GridLayout
     private lateinit var channelBar: LinearLayout
+    private lateinit var logBox: TextView
 
     private lateinit var btnSingle: Button
     private lateinit var btnGrid18: Button
@@ -58,12 +67,13 @@ class MainActivity : AppCompatActivity() {
     private var isStreaming = false
 
     private val tiles = LinkedHashMap<Int, TileHolder>()
+    private val logLines = ArrayList<String>()
     private var activeSession: DvripMultiStreamSession? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val prefs = getSharedPreferences("netwatch_34567", MODE_PRIVATE)
+        val saved = CredentialStore.load(this)
         val root = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0B1120"))
             isFillViewport = true
@@ -71,11 +81,10 @@ class MainActivity : AppCompatActivity() {
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(20))
+            setPadding(dp(14), dp(14), dp(14), dp(24))
         }
         root.addView(content)
 
-        // Header bar
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -97,17 +106,16 @@ class MainActivity : AppCompatActivity() {
         header.addView(toggleFormBtn)
         content.addView(header)
 
-        // Connection form card
         formContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBox("#111827", "#1E293B", 10)
             setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
-        hostInput = makeInput("Indirizzo IP o DDNS (es. 192.168.1.10)", prefs.getString("host", "") ?: "")
-        portInput = makeInput("Porta (34567)", prefs.getInt("port", 34567).toString(), InputType.TYPE_CLASS_NUMBER)
-        userInput = makeInput("Username", prefs.getString("user", "admin") ?: "admin")
-        passInput = makeInput("Password (vuota se predefinita)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        hostInput = makeInput("Indirizzo IP o DDNS (es. 192.168.1.10)", saved.host)
+        portInput = makeInput("Porta (34567)", saved.port.toString(), InputType.TYPE_CLASS_NUMBER)
+        userInput = makeInput("Username", saved.username)
+        passInput = makeInput("Password (vuota se predefinita)", saved.password, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
 
         val rowHostPort = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         hostInput.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2.2f).apply {
@@ -127,6 +135,29 @@ class MainActivity : AppCompatActivity() {
         passInput.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         rowUserPass.addView(userInput)
         rowUserPass.addView(passInput)
+
+        val rowSaveCreds = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        rememberPassCheck = CheckBox(this).apply {
+            text = "Ricorda password"
+            isChecked = saved.rememberPassword
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!isChecked) {
+                    saveCurrentPrefs(showFeedback = false)
+                }
+            }
+        }
+        val btnSaveCreds = makeButton("Salva dati", "#1E293B", "#E2E8F0") {
+            saveCurrentPrefs(showFeedback = true)
+        }
+        rowSaveCreds.addView(rememberPassCheck)
+        rowSaveCreds.addView(btnSaveCreds)
 
         val rowActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -163,6 +194,7 @@ class MainActivity : AppCompatActivity() {
 
         formContainer.addView(rowHostPort)
         formContainer.addView(rowUserPass)
+        formContainer.addView(rowSaveCreds)
         formContainer.addView(rowActions)
         formContainer.addView(streamToggleBtn)
         content.addView(formContainer)
@@ -175,7 +207,6 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(statusBanner)
 
-        // View mode switcher: Singola | Visione 1-8 | Visione 9-16
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(10))
@@ -194,18 +225,47 @@ class MainActivity : AppCompatActivity() {
         modeRow.addView(btnGrid916)
         content.addView(modeRow)
 
-        // Video grid container
         videoGrid = GridLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         content.addView(videoGrid)
 
-        // Channel selector buttons for single view
         channelBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(10), 0, 0)
         }
         content.addView(channelBar)
+
+        // Diagnostic log box for troubleshooting stream handshakes & MediaCodec
+        val logHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        val logTitle = TextView(this).apply {
+            text = "Log diagnostica DVRIP"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnCopyLog = makeButton("Copia log", "#1E293B", "#CBD5E1") {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("DVRIP Log", logLines.joinToString("\n")))
+            statusBanner.text = "Log copiato negli appunti."
+        }
+        logHeader.addView(logTitle)
+        logHeader.addView(btnCopyLog)
+        content.addView(logHeader)
+
+        logBox = TextView(this).apply {
+            text = "Nessun evento ancora registrato."
+            textSize = 11f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#94A3B8"))
+            background = roundedBox("#060913", "#1E293B", 8)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        content.addView(logBox)
 
         setContentView(root)
         rebuildVideoGrid()
@@ -218,7 +278,7 @@ class MainActivity : AppCompatActivity() {
         if (wasRunning) stopStreaming("Rotazione schermo...")
         rebuildVideoGrid()
         if (wasRunning) {
-            videoGrid.postDelayed({ startStreaming() }, 150)
+            videoGrid.postDelayed({ startStreaming() }, 200)
         }
     }
 
@@ -234,6 +294,17 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun appendLog(msg: String) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        runOnUiThread {
+            logLines.add(0, "[$ts] $msg")
+            if (logLines.size > 25) {
+                logLines.removeAt(logLines.lastIndex)
+            }
+            logBox.text = logLines.joinToString("\n")
+        }
+    }
+
     private fun switchMode(nextMode: ViewMode, forceStart: Boolean = false) {
         val wasRunning = isStreaming || forceStart
         stopStreaming(if (wasRunning) "Cambio vista..." else "Vista selezionata.")
@@ -242,7 +313,7 @@ class MainActivity : AppCompatActivity() {
         rebuildVideoGrid()
         rebuildChannelButtons()
         if (wasRunning && hostInput.text.toString().trim().isNotEmpty()) {
-            videoGrid.postDelayed({ startStreaming() }, 150)
+            videoGrid.postDelayed({ startStreaming() }, 200)
         }
     }
 
@@ -379,7 +450,7 @@ class MainActivity : AppCompatActivity() {
                 stopStreaming("Cambio canale...")
                 rebuildVideoGrid()
                 if (wasRunning) {
-                    videoGrid.postDelayed({ startStreaming() }, 150)
+                    videoGrid.postDelayed({ startStreaming() }, 200)
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -390,12 +461,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun savePrefs(host: String, port: Int, user: String) {
-        getSharedPreferences("netwatch_34567", MODE_PRIVATE).edit()
-            .putString("host", host)
-            .putInt("port", port)
-            .putString("user", user)
-            .apply()
+    private fun saveCurrentPrefs(showFeedback: Boolean = false) {
+        val host = hostInput.text.toString().trim()
+        val port = portInput.text.toString().trim().toIntOrNull() ?: 34567
+        val user = userInput.text.toString().trim().ifEmpty { "admin" }
+        val pass = passInput.text.toString()
+        val rememberPass = rememberPassCheck.isChecked
+
+        CredentialStore.save(this, host, port, user, pass, rememberPass)
+        if (showFeedback) {
+            statusBanner.text = if (rememberPass) {
+                "IP/DDNS, username e password salvati (password cifrata)."
+            } else {
+                "IP/DDNS e username salvati (password non memorizzata)."
+            }
+            appendLog("Dati salvati per $host:$port")
+        }
     }
 
     private fun runProbe() {
@@ -408,8 +489,9 @@ class MainActivity : AppCompatActivity() {
             statusBanner.text = "Inserisci prima l'indirizzo IP o DDNS del DVR."
             return
         }
-        savePrefs(host, port, user)
+        saveCurrentPrefs(showFeedback = false)
         statusBanner.text = "Verifica connessione su $host:$port..."
+        appendLog("Probe su $host:$port...")
 
         thread {
             val res = probeDvrDevice(host, port, user, pass)
@@ -421,11 +503,14 @@ class MainActivity : AppCompatActivity() {
                             channelTitles[i] = res.channelTitles[i]
                         }
                     }
-                    statusBanner.text = "OK: ${res.deviceType} · FW ${res.softwareVersion} · ${res.channelCount} canali"
+                    val infoText = "OK: ${res.deviceType} · FW ${res.softwareVersion} · ${res.channelCount} canali"
+                    statusBanner.text = infoText
+                    appendLog(infoText)
                     rebuildVideoGrid()
                     rebuildChannelButtons()
                 } else {
                     statusBanner.text = res.errorMessage ?: "Verifica fallita."
+                    appendLog(res.errorMessage ?: "Verifica fallita.")
                 }
             }
         }
@@ -441,7 +526,7 @@ class MainActivity : AppCompatActivity() {
             statusBanner.text = "Inserisci prima l'indirizzo IP o DDNS del DVR."
             return
         }
-        savePrefs(host, port, user)
+        saveCurrentPrefs(showFeedback = false)
         stopStreaming("Connessione a $host:$port...")
 
         val channels = activeChannelList()
@@ -457,7 +542,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (surfaceMap.isEmpty()) {
-            videoGrid.postDelayed({ startStreaming() }, 150)
+            appendLog("Attesa inizializzazione TextureView...")
+            videoGrid.postDelayed({ startStreaming() }, 200)
             return
         }
 
@@ -494,6 +580,7 @@ class MainActivity : AppCompatActivity() {
                     statusBanner.text = errMsg
                 }
             },
+            onLog = { logMsg -> appendLog(logMsg) },
         )
         activeSession = session
         session.start()

@@ -69,6 +69,11 @@ fun formatSessionHex(sessionId: Int): String {
     return "0x" + unsigned.toString(16).padStart(8, '0')
 }
 
+fun toHexPrefix(bytes: ByteArray, maxLen: Int = 16): String {
+    val count = minOf(bytes.size, maxLen)
+    return (0 until count).joinToString(" ") { String.format("%02X", bytes[it].toInt() and 0xFF) }
+}
+
 fun buildDvripPacket(sessionId: Int, seq: Int, msgId: Int, payload: JSONObject): ByteArray {
     val jsonBytes = (payload.toString() + "\n\u0000").toByteArray(Charsets.UTF_8)
     val bb = ByteBuffer.allocate(20 + jsonBytes.size).order(ByteOrder.LITTLE_ENDIAN)
@@ -211,6 +216,10 @@ class SofiaMediaExtractor {
                 when (b3) {
                     0xFC -> { // I-frame (16-byte header)
                         if (buf.size - pos < 16) break
+                        val codecByte = buf[pos + 4].toInt() and 0xFF
+                        if (codecByte == 0x03 || codecByte == 0x05) {
+                            if (codecFlag == 1) h265Detected = true
+                        }
                         val len = readUInt32LE(buf, pos + 12)
                         if (len <= 0 || len > 2 * 1024 * 1024) {
                             pos += 4
@@ -253,6 +262,37 @@ class SofiaMediaExtractor {
                         pos += 8 + len
                         continue
                     }
+                    else -> {
+                        // Raw 3-byte Annex-B NAL unit (without Sofia FC/FD wrapper)
+                        val nalType = b3 and 0x1F
+                        if (nalType in 1..12) {
+                            val nextSofia = findNextSofiaHeader(buf, pos + 4)
+                            if (nextSofia != -1) {
+                                val raw = buf.copyOfRange(pos, nextSofia)
+                                out.add(ExtractedFrame(raw, isKeyFrame = (nalType == 5 || nalType == 7), isH265 = h265Detected))
+                                pos = nextSofia
+                                continue
+                            } else if (buf.size - pos > 4) {
+                                val raw = buf.copyOfRange(pos, buf.size)
+                                out.add(ExtractedFrame(raw, isKeyFrame = (nalType == 5 || nalType == 7), isH265 = h265Detected))
+                                pos = buf.size
+                                break
+                            }
+                        }
+                    }
+                }
+            } else if (b0 == 0x00 && b1 == 0x00 && b2 == 0x00 && b3 == 0x01 && buf.size - pos >= 5) {
+                // Raw 4-byte Annex-B NAL unit (without Sofia FC/FD wrapper)
+                val nalHeader = buf[pos + 4].toInt() and 0xFF
+                val nalType = nalHeader and 0x1F
+                if (nalType in 1..12) {
+                    val nextSofia = findNextSofiaHeader(buf, pos + 4)
+                    val end = if (nextSofia != -1) nextSofia else buf.size
+                    val raw = buf.copyOfRange(pos, end)
+                    out.add(ExtractedFrame(raw, isKeyFrame = (nalType == 5 || nalType == 7), isH265 = h265Detected))
+                    pos = end
+                    if (nextSofia == -1) break
+                    continue
                 }
             }
 
@@ -273,6 +313,18 @@ class SofiaMediaExtractor {
 
         buf = if (pos >= buf.size) ByteArray(0) else buf.copyOfRange(pos, buf.size)
         return out
+    }
+
+    private fun findNextSofiaHeader(arr: ByteArray, start: Int): Int {
+        for (i in start until (arr.size - 3)) {
+            if (arr[i] == 0.toByte() && arr[i + 1] == 0.toByte() && arr[i + 2] == 1.toByte()) {
+                val b3 = arr[i + 3].toInt() and 0xFF
+                if (b3 == 0xFC || b3 == 0xFD || b3 == 0xFA || b3 == 0xF9 || b3 == 0xFE) {
+                    return i
+                }
+            }
+        }
+        return -1
     }
 }
 
@@ -307,7 +359,7 @@ fun probeDvrDevice(host: String, port: Int, username: String, password: String):
         } else {
             loginRsp.sessionId
         }
-        val sessionHex = formatSessionHex(sessionId)
+        val sessionHex = if (rawSess.isNotBlank()) rawSess else formatSessionHex(sessionId)
         var channelCount = lJson?.optInt("ChannelNum", 0) ?: 0
         if (channelCount <= 0) channelCount = lJson?.optInt("ExtraChannel", 4) ?: 4
         val deviceType = lJson?.optString("DeviceType", "DVR Generico") ?: "DVR Generico"
@@ -387,6 +439,7 @@ class DvripMultiStreamSession(
     private val surfaces: Map<Int, Surface>,
     private val onChannelStatus: (channel: Int, status: String, isLive: Boolean) -> Unit,
     private val onSessionError: (message: String) -> Unit,
+    private val onLog: (message: String) -> Unit,
 ) {
     private val running = AtomicBoolean(true)
     private val seq = AtomicInteger(0)
@@ -398,9 +451,10 @@ class DvripMultiStreamSession(
     fun start() {
         thread(name = "dvrip-ctrl") {
             try {
+                onLog("Connessione TCP di controllo a $host:$port...")
                 val ctrl = Socket()
                 ctrl.connect(InetSocketAddress(host, port), 6000)
-                ctrl.soTimeout = 10000
+                ctrl.soTimeout = 8000
                 controlSocket = ctrl
 
                 val out = ctrl.getOutputStream()
@@ -420,6 +474,7 @@ class DvripMultiStreamSession(
                 val lJson = parseDvripJson(loginRsp.payload)
                 val ret = lJson?.optInt("Ret", -1) ?: -1
                 if (loginRsp.msgId != DvripCmd.LOGIN_RSP || ret != 100) {
+                    onLog("Login fallito: msgId=${loginRsp.msgId}, Ret=$ret")
                     onSessionError("Login rifiutato dal DVR (Ret $ret)")
                     stop()
                     return@thread
@@ -431,15 +486,14 @@ class DvripMultiStreamSession(
                 } else {
                     loginRsp.sessionId
                 }
-                val sessionHex = formatSessionHex(sessionId)
+                val sessionHex = if (rawSess.isNotBlank()) rawSess else formatSessionHex(sessionId)
+                onLog("Login OK · Session=$sessionHex")
 
-                // Launch media stream threads for each channel
                 for (ch in channels) {
                     if (!running.get()) break
                     startChannelStream(ch, sessionId, sessionHex)
                 }
 
-                // KeepAlive loop on control socket
                 var lastKeepAlive = System.currentTimeMillis()
                 ctrl.soTimeout = 1500
                 while (running.get() && !ctrl.isClosed) {
@@ -455,100 +509,142 @@ class DvripMultiStreamSession(
                         lastKeepAlive = now
                     }
                     try {
-                        reader.nextPacket()
+                        val ctrlPkt = reader.nextPacket()
+                        val cJson = parseDvripJson(ctrlPkt.payload)
+                        if (ctrlPkt.msgId == DvripCmd.MONITOR_RSP) {
+                            onLog("Control RX 1411: ${cJson?.toString() ?: "vuoto"}")
+                        } else if (ctrlPkt.msgId == DvripCmd.MONITOR_DATA) {
+                            onLog("Ricevuto 1412 su socket controllo (${ctrlPkt.payload.size}B)")
+                        }
                     } catch (_: java.net.SocketTimeoutException) {
                         // Normal idle read timeout
                     }
                 }
             } catch (e: Exception) {
                 if (running.get()) {
-                    onSessionError("Errore connessione DVR: ${e.message ?: e.javaClass.simpleName}")
+                    val msg = e.message ?: e.javaClass.simpleName
+                    onLog("Errore socket controllo: $msg")
+                    onSessionError("Errore connessione DVR: $msg")
                     stop()
                 }
             }
         }
     }
 
+    private fun buildMonitorPayload(action: String, channel: Int, stream: String, sessionHex: String): JSONObject {
+        return JSONObject().apply {
+            put("Name", "OPMonitor")
+            put("OPMonitor", JSONObject().apply {
+                put("Action", action)
+                put("Parameter", JSONObject().apply {
+                    put("Channel", channel)
+                    put("CombinMode", "NONE")
+                    put("StreamType", stream)
+                    put("TransMode", "TCP")
+                })
+            })
+            put("SessionID", sessionHex)
+        }
+    }
+
     private fun startChannelStream(channel: Int, sessionId: Int, sessionHex: String) {
-        val surface = surfaces[channel] ?: return
+        val surface = surfaces[channel]
+        if (surface == null) {
+            onLog("CH ${channel + 1}: Surface non pronta")
+            onChannelStatus(channel, "NO SURF", false)
+            return
+        }
         onChannelStatus(channel, "CONN...", false)
 
         thread(name = "dvrip-ch-$channel") {
             val media = Socket()
             mediaSockets[channel] = media
-            val decoder = H264SurfaceDecoder(surface)
+            val decoder = H264SurfaceDecoder(surface) { msg ->
+                onLog("CH ${channel + 1}: $msg")
+            }
             decoders[channel] = decoder
 
             try {
                 media.connect(InetSocketAddress(host, port), 5000)
-                media.soTimeout = 10000
+                media.soTimeout = 4000
                 val mOut = media.getOutputStream()
                 val mReader = DvripPacketReader(media.getInputStream())
                 val extractor = SofiaMediaExtractor()
 
-                mOut.write(buildDvripPacket(sessionId, 0, DvripCmd.MONITOR_CLAIM, JSONObject().apply {
-                    put("Name", "OPMonitor")
-                    put("OPMonitor", JSONObject().apply {
-                        put("Action", "Claim")
-                        put("Parameter", JSONObject().apply {
-                            put("Channel", channel)
-                            put("CombinMode", "NONE")
-                            put("StreamType", streamType)
-                            put("TransMode", "TCP")
-                        })
-                    })
-                    put("SessionID", sessionHex)
-                }))
+                var activeStream = streamType
+                var mediaSeq = 0
+                onLog("CH ${channel + 1}: TX Claim 1413 ($activeStream)")
+                mOut.write(buildDvripPacket(sessionId, mediaSeq++, DvripCmd.MONITOR_CLAIM, buildMonitorPayload("Claim", channel, activeStream, sessionHex)))
                 mOut.flush()
 
                 var started = false
+                var gotData = false
+                var totalBytes = 0L
+                var totalFrames = 0
+                var retriedMain = false
+
                 while (running.get() && !media.isClosed) {
                     val pkt = try {
                         mReader.nextPacket()
                     } catch (_: java.net.SocketTimeoutException) {
+                        if (!started) {
+                            onLog("CH ${channel + 1}: Timeout attesa 1414, invio Start 1410 diretto")
+                            started = true
+                            sendStartCommand(sessionId, sessionHex, channel, activeStream)
+                        }
                         continue
                     }
 
                     if (pkt.msgId == DvripCmd.MONITOR_CLAIM_RSP && !started) {
                         val json = parseDvripJson(pkt.payload)
                         val ret = json?.optInt("Ret", 100) ?: 100
+                        onLog("CH ${channel + 1}: RX Claim RSP 1414 Ret=$ret")
                         if (ret != 100) {
-                            onChannelStatus(channel, "NO CH ($ret)", false)
+                            if (activeStream == "Extra1" && !retriedMain && channels.size == 1) {
+                                retriedMain = true
+                                activeStream = "Main"
+                                onLog("CH ${channel + 1}: Extra1 rifiutato (Ret $ret), riprovo con Main")
+                                mOut.write(buildDvripPacket(sessionId, mediaSeq++, DvripCmd.MONITOR_CLAIM, buildMonitorPayload("Claim", channel, activeStream, sessionHex)))
+                                mOut.flush()
+                                continue
+                            }
+                            onChannelStatus(channel, "ERR $ret", false)
                             break
                         }
                         started = true
-                        val ctrl = controlSocket
-                        if (ctrl != null && !ctrl.isClosed) {
-                            synchronized(ctrlLock) {
-                                ctrl.getOutputStream().write(
-                                    buildDvripPacket(sessionId, seq.getAndIncrement(), DvripCmd.MONITOR_REQ, JSONObject().apply {
-                                        put("Name", "OPMonitor")
-                                        put("OPMonitor", JSONObject().apply {
-                                            put("Action", "Start")
-                                            put("Parameter", JSONObject().apply {
-                                                put("Channel", channel)
-                                                put("CombinMode", "NONE")
-                                                put("StreamType", streamType)
-                                                put("TransMode", "TCP")
-                                            })
-                                        })
-                                        put("SessionID", sessionHex)
-                                    }),
-                                )
-                                ctrl.getOutputStream().flush()
-                            }
-                            onChannelStatus(channel, "LIVE", true)
-                        }
+                        onChannelStatus(channel, "AVVIO...", false)
+                        sendStartCommand(sessionId, sessionHex, channel, activeStream)
+                        media.soTimeout = 10000
                     } else if (pkt.msgId == DvripCmd.MONITOR_DATA) {
-                        val frames = extractor.push(pkt.payload, pkt.codecFlag)
-                        for (frame in frames) {
-                            if (!running.get()) break
-                            decoder.feedFrame(frame.data, frame.isKeyFrame, frame.isH265)
+                        if (!gotData) {
+                            gotData = true
+                            started = true
+                            media.soTimeout = 10000
+                            onLog("CH ${channel + 1}: Primo 1412 (${pkt.payload.size}B, codecFlag=${pkt.codecFlag}, hex=${toHexPrefix(pkt.payload)})")
                         }
+                        totalBytes += pkt.payload.size
+                        val frames = extractor.push(pkt.payload, pkt.codecFlag)
+                        if (frames.isNotEmpty()) {
+                            for (frame in frames) {
+                                if (!running.get()) break
+                                totalFrames++
+                                if (totalFrames == 1) {
+                                    onLog("CH ${channel + 1}: Primo frame estratto (${frame.data.size}B, key=${frame.isKeyFrame}, hex=${toHexPrefix(frame.data, 12)})")
+                                }
+                                decoder.feedFrame(frame.data, frame.isKeyFrame, frame.isH265)
+                            }
+                            onChannelStatus(channel, "LIVE ${totalBytes / 1024}KB", true)
+                        } else if (totalBytes > 0 && totalFrames == 0) {
+                            onChannelStatus(channel, "RAW ${totalBytes / 1024}KB", false)
+                        }
+                    } else {
+                        val j = parseDvripJson(pkt.payload)
+                        onLog("CH ${channel + 1}: RX msgId=${pkt.msgId} ${j?.toString() ?: ""}")
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 if (running.get()) {
+                    onLog("CH ${channel + 1}: Eccezione ${e.message ?: e.javaClass.simpleName}")
                     onChannelStatus(channel, "OFFLINE", false)
                 }
             } finally {
@@ -559,6 +655,19 @@ class DvripMultiStreamSession(
                 } catch (_: Exception) {
                 }
                 mediaSockets.remove(channel)
+            }
+        }
+    }
+
+    private fun sendStartCommand(sessionId: Int, sessionHex: String, channel: Int, stream: String) {
+        val ctrl = controlSocket
+        if (ctrl != null && !ctrl.isClosed) {
+            synchronized(ctrlLock) {
+                onLog("CH ${channel + 1}: TX Start 1410 ($stream)")
+                ctrl.getOutputStream().write(
+                    buildDvripPacket(sessionId, seq.getAndIncrement(), DvripCmd.MONITOR_REQ, buildMonitorPayload("Start", channel, stream, sessionHex)),
+                )
+                ctrl.getOutputStream().flush()
             }
         }
     }

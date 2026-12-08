@@ -13,4 +13,3 @@ App Android nativa in Kotlin per collegarsi direttamente ai DVR generici (protoc
 3. Su GitHub vai nella scheda **Actions** → seleziona **Build Android APK** (parte automaticamente al push, oppure premi **Run workflow**).
 4. Al termine della build (circa 1–2 minuti), apri il workflow completato e scarica l'artifact **`NetWatch-34567-debug-apk`** contenente `app-debug.apk`.
 5. Trasferisci `app-debug.apk` sul telefono Android e installalo.
-# NetWatch
