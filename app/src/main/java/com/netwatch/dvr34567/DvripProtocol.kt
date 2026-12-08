@@ -196,8 +196,28 @@ class SofiaMediaExtractor {
         return (arr[offset].toInt() and 0xFF) or ((arr[offset + 1].toInt() and 0xFF) shl 8)
     }
 
-    fun push(chunk: ByteArray, codecFlag: Int): List<ExtractedFrame> {
-        if (codecFlag == 1) h265Detected = true
+    private fun detectH265FromNals(frame: ByteArray): Boolean? {
+        for (i in 0 until frame.size - 4) {
+            if (frame[i] == 0.toByte() && frame[i + 1] == 0.toByte()) {
+                val offset = if (frame[i + 2] == 0.toByte() && frame[i + 3] == 1.toByte()) {
+                    i + 4
+                } else if (frame[i + 2] == 1.toByte()) {
+                    i + 3
+                } else {
+                    continue
+                }
+                if (offset >= frame.size) break
+                val nalByte = frame[offset].toInt() and 0xFF
+                val h264Type = nalByte and 0x1F
+                if (h264Type == 7 || h264Type == 8) return false
+                val h265Type = (nalByte shr 1) and 0x3F
+                if (h265Type == 32 || h265Type == 33 || h265Type == 34) return true
+            }
+        }
+        return null
+    }
+
+    fun push(chunk: ByteArray, _codecFlag: Int): List<ExtractedFrame> {
         val combined = ByteArray(buf.size + chunk.size)
         System.arraycopy(buf, 0, combined, 0, buf.size)
         System.arraycopy(chunk, 0, combined, buf.size, chunk.size)
@@ -217,9 +237,6 @@ class SofiaMediaExtractor {
                     0xFC -> { // I-frame (16-byte header)
                         if (buf.size - pos < 16) break
                         val codecByte = buf[pos + 4].toInt() and 0xFF
-                        if (codecByte == 0x03 || codecByte == 0x05) {
-                            if (codecFlag == 1) h265Detected = true
-                        }
                         val len = readUInt32LE(buf, pos + 12)
                         if (len <= 0 || len > 2 * 1024 * 1024) {
                             pos += 4
@@ -227,6 +244,8 @@ class SofiaMediaExtractor {
                         }
                         if (buf.size - pos < 16 + len) break
                         val frame = buf.copyOfRange(pos + 16, pos + 16 + len)
+                        val nalCodec = detectH265FromNals(frame)
+                        h265Detected = nalCodec ?: (codecByte == 0x03 || codecByte == 0x05)
                         out.add(ExtractedFrame(frame, isKeyFrame = true, isH265 = h265Detected))
                         pos += 16 + len
                         continue
